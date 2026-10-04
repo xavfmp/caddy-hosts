@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+#
+# caddy-hosts - manage Caddy vhosts as one file per site in /etc/caddy/sites/
+#
+# Usage:
+#   caddy-hosts add <domain> <upstream> [--http-only] [--protect] [comment]
+#   caddy-hosts del <domain>
+#   caddy-hosts list
+#   caddy-hosts show <domain>
+#   caddy-hosts edit <domain>
+#   caddy-hosts reload
+#
+# <upstream> is host:port (e.g. 10.0.0.5:8080); port defaults to 80.
+#
+# Every generated site gets a JSON "log" directive with its own file in
+# /var/log/caddy/ (what log-based tools such as CrowdSec need to see traffic).
+#
+# --protect adds a forward_auth block pointing at an Authelia instance
+# (AUTHELIA_UPSTREAM). Without it a new host is NOT behind Authelia, even if
+# an access_control rule matches its domain: rules only apply to requests that
+# actually reach Authelia. Never use --protect on the Authelia portal itself.
+#
+# Every change is checked with `caddy validate` before being applied; on error
+# the file is restored (or removed) and nothing is reloaded.
+#
+# Environment overrides:
+#   SITES_DIR         (default /etc/caddy/sites)
+#   CADDYFILE         (default /etc/caddy/Caddyfile, must `import sites/*.caddy`)
+#   LOG_DIR           (default /var/log/caddy)
+#   AUTHELIA_UPSTREAM (default 127.0.0.1:9091; use https://auth.example.com
+#                      for a remote instance, see README)
+
+set -euo pipefail
+
+SITES_DIR="${SITES_DIR:-/etc/caddy/sites}"
+CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
+LOG_DIR="${LOG_DIR:-/var/log/caddy}"
+AUTHELIA_UPSTREAM="${AUTHELIA_UPSTREAM:-127.0.0.1:9091}"
+
+mkdir -p "$SITES_DIR" "$LOG_DIR"
+chown caddy:caddy "$LOG_DIR" 2>/dev/null || true
+
+usage() {
+  cat <<EOF
+Usage:
+  $(basename "$0") add <domain> <upstream> [--http-only] [--protect] [comment]
+  $(basename "$0") del <domain>
+  $(basename "$0") list
+  $(basename "$0") show <domain>
+  $(basename "$0") edit <domain>
+  $(basename "$0") reload
+
+Examples:
+  $(basename "$0") add app.example.com 10.0.0.5:8080 "my app"
+  $(basename "$0") add internal.lan 10.0.0.6:80 --http-only "no TLS"
+  $(basename "$0") add admin.example.com 10.0.0.7:3000 --protect "behind Authelia"
+  $(basename "$0") del app.example.com
+  $(basename "$0") list
+EOF
+  exit 1
+}
+
+site_file() { echo "${SITES_DIR}/${1}.caddy"; }
+
+validate_and_reload() {
+  local errlog
+  errlog="$(mktemp)"
+  # Validate as the "caddy" user: `caddy validate` actually opens configured
+  # log files (not just parses syntax) -- running it as root would leave
+  # root-owned log files behind that the real service (User=caddy) can't
+  # write to afterwards.
+  if ! runuser -u caddy -- caddy validate --config "$CADDYFILE" --adapter caddyfile >"$errlog" 2>&1; then
+    echo "ERROR: invalid Caddy configuration, rolled back." >&2
+    cat "$errlog" >&2
+    rm -f "$errlog"
+    return 1
+  fi
+  rm -f "$errlog"
+  chown -R caddy:caddy "$LOG_DIR"
+  systemctl reload caddy
+  echo "Caddy reloaded."
+}
+
+cmd_add() {
+  local domain="${1:?domain required}"
+  local upstream="${2:?upstream required (host:port)}"
+  shift 2
+
+  local http_only=0
+  local protect=0
+  local comment=""
+  for arg in "$@"; do
+    case "$arg" in
+      --http-only) http_only=1 ;;
+      --protect) protect=1 ;;
+      *) comment="$arg" ;;
+    esac
+  done
+
+  [[ "$upstream" == *:* ]] || upstream="${upstream}:80"
+
+  local file
+  file="$(site_file "$domain")"
+  local backup=""
+  local existed=0
+  if [[ -f "$file" ]]; then
+    existed=1
+    backup="$(mktemp)"
+    cp "$file" "$backup"
+  fi
+
+  local address="$domain"
+  [[ "$http_only" -eq 1 ]] && address="http://${domain}"
+
+  {
+    [[ -n "$comment" ]] && echo "# ${comment}"
+    echo "${address} {"
+    echo "	encode zstd gzip"
+    echo "	log {"
+    echo "		output file ${LOG_DIR}/${domain}.log {"
+    echo "			roll_size 10mb"
+    echo "			roll_keep 5"
+    echo "		}"
+    echo "		format json"
+    echo "	}"
+    if [[ "$protect" -eq 1 ]]; then
+      echo "	forward_auth ${AUTHELIA_UPSTREAM} {"
+      echo "		uri /api/authz/forward-auth"
+      [[ "$AUTHELIA_UPSTREAM" == https://* ]] && echo "		header_up Host {upstream_hostport}"
+      echo "		copy_headers Remote-User Remote-Groups Remote-Name Remote-Email"
+      echo "	}"
+    fi
+    echo "	reverse_proxy ${upstream}"
+    echo "}"
+  } > "$file"
+
+  if validate_and_reload; then
+    local protect_note=""
+    [[ "$protect" -eq 1 ]] && protect_note=" [protected by Authelia]"
+    echo "Added: ${domain} -> ${upstream} ${comment:+(${comment})}${protect_note}"
+    [[ -n "$backup" ]] && rm -f "$backup"
+  else
+    if [[ "$existed" -eq 1 ]]; then
+      mv "$backup" "$file"
+    else
+      rm -f "$file"
+    fi
+    exit 1
+  fi
+}
+
+cmd_del() {
+  local domain="${1:?domain required}"
+  local file
+  file="$(site_file "$domain")"
+  [[ -f "$file" ]] || { echo "No host '$domain' found." >&2; exit 1; }
+
+  local backup
+  backup="$(mktemp)"
+  cp "$file" "$backup"
+  rm -f "$file"
+
+  if validate_and_reload; then
+    echo "Removed: ${domain}"
+    rm -f "$backup"
+  else
+    mv "$backup" "$file"
+    exit 1
+  fi
+}
+
+cmd_list() {
+  printf "%-30s %s\n" "DOMAIN" "FILE"
+  shopt -s nullglob
+  local f
+  for f in "$SITES_DIR"/*.caddy; do
+    printf "%-30s %s\n" "$(basename "$f" .caddy)" "$f"
+  done
+}
+
+cmd_show() {
+  local domain="${1:?domain required}"
+  local file
+  file="$(site_file "$domain")"
+  [[ -f "$file" ]] || { echo "No host '$domain' found." >&2; exit 1; }
+  cat "$file"
+}
+
+cmd_edit() {
+  local domain="${1:?domain required}"
+  local file
+  file="$(site_file "$domain")"
+  [[ -f "$file" ]] || { echo "No host '$domain' found." >&2; exit 1; }
+
+  local backup
+  backup="$(mktemp)"
+  cp "$file" "$backup"
+
+  "${EDITOR:-nano}" "$file"
+
+  if validate_and_reload; then
+    rm -f "$backup"
+  else
+    mv "$backup" "$file"
+    exit 1
+  fi
+}
+
+case "${1:-}" in
+  add)    shift; cmd_add "$@" ;;
+  del)    shift; cmd_del "$@" ;;
+  list)   cmd_list ;;
+  show)   shift; cmd_show "$@" ;;
+  edit)   shift; cmd_edit "$@" ;;
+  reload) validate_and_reload ;;
+  *) usage ;;
+esac
