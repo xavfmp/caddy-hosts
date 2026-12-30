@@ -1,5 +1,7 @@
 # caddy-hosts
 
+**English** · [Français](README.fr.md)
+
 A tiny Bash CLI to manage [Caddy](https://caddyserver.com/) virtual hosts as **one file per site**, safely.
 
 No hand-editing of a big Caddyfile: add, remove or edit a vhost with one command. Every change is validated with `caddy validate` **before** Caddy is reloaded, and rolled back if it fails, so a typo never takes your reverse proxy down.
