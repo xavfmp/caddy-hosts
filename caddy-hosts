@@ -138,7 +138,7 @@ cmd_add() {
     local protect_note=""
     [[ "$protect" -eq 1 ]] && protect_note=" [protected by Authelia]"
     echo "Added: ${domain} -> ${upstream} ${comment:+(${comment})}${protect_note}"
-    [[ -n "$backup" ]] && rm -f "$backup"
+    if [[ -n "$backup" ]]; then rm -f "$backup"; fi
   else
     if [[ "$existed" -eq 1 ]]; then
       mv "$backup" "$file"
